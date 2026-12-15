@@ -80,19 +80,20 @@ Final automated run on the target-class host:
 
 ```
 .venv/bin/python -B -m pytest tests -v -p no:cacheprovider
-68 passed in 73.82s
+69 passed in 100.79s
 ```
 
-An earlier identical 68-test run took 84.55s; timings vary with host load.
+Earlier 68-test runs took 73.82s and 84.55s before the progress regression was
+added; timings vary with host load.
 
 - 0 failed, 0 skipped, 0 blocked.
 - The original seven tests are included and pass.
 - Counts by area: cancellation 8, compatibility/validation 25, original converter
-  7, launcher/startup 9, queue 5, file safety 11, UI logic 3.
+  7, launcher/startup 9, progress 1, queue 5, file safety 11, UI logic 3.
 
 During development, an initial 45-test run had 3 failures caused by the rejected
 hard audio-bitrate floor; the policy was corrected and the affected tests were
-replaced with explicit native-AAC behavior checks. The final suite is 68 tests.
+replaced with explicit native-AAC behavior checks. The final suite is 69 tests.
 
 ## Measurements
 
