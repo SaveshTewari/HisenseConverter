@@ -1,71 +1,208 @@
 """
-FFmpeg execution engine and progress parser.
-Optimized for Acer i5-6200U, 4GB RAM, and mechanical HDD (2 threads max, 1 concurrent process).
-"""
-import subprocess
-import re
-import os
+FFmpeg execution engine, conversion planning and progress parsing.
 
-from src.compatibility import HISENSE_SPECS, PRESETS
-from src.media_filters import build_filter_graph, detect_hdr
-from src.reliability import logger
+The engine encodes to a private temporary file, validates that file, and only
+then publishes it with an atomic no-overwrite operation.  It never passes the
+final destination path to FFmpeg, so FFmpeg cannot overwrite an existing file.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Callable, Optional
+
+from src.compatibility import H264_LEVEL_LIMITS, HISENSE_SPECS, PRESETS
+from src.file_safety import (
+    create_temp_output,
+    publish_no_replace,
+    remove_owned_temp,
+    unique_output_path,
+)
+from src.media_filters import (
+    build_filter_graph,
+    detect_hdr,
+    display_dimensions,
+    fit_output_dimensions,
+    get_rotation,
+)
+from src.process_runner import (
+    Cancellation,
+    ProcessCancelled,
+    ProcessError,
+    run_capture,
+    run_ffmpeg,
+)
+from src.reliability import available_bytes
+from src.validator import validate_output
+
+_MIB = 1024 * 1024
+_DISK_FASTSTART_ALLOWANCE = 64 * _MIB
+_DISK_SAFETY_MARGIN = 128 * _MIB
+_DISK_MINIMUM = 256 * _MIB
+_DISK_WATCH_FLOOR = 128 * _MIB
+_PROBE_TIMEOUT = 30.0
+_ENCODE_STALL_TIMEOUT = 180.0
+_VALIDATE_STALL_TIMEOUT = 180.0
+
+_COMMON_FRAME_RATES = (
+    Fraction(60),
+    Fraction(60000, 1001),
+    Fraction(50),
+    Fraction(30000, 1001),
+    Fraction(30),
+    Fraction(25),
+    Fraction(24000, 1001),
+    Fraction(24),
+    Fraction(15),
+    Fraction(12),
+    Fraction(10),
+)
+
+
+@dataclass
+class ConversionResult:
+    success: bool = False
+    output_path: Optional[str] = None
+    mode: str = ""
+    message: str = ""
+    cancelled: bool = False
+    notices: list[str] = field(default_factory=list)
+    duration: float = 0.0
+
+
+def _parse_rate(value) -> Optional[Fraction]:
+    if value is None:
+        return None
+    try:
+        rate = Fraction(str(value))
+    except (ValueError, ZeroDivisionError):
+        return None
+    return rate if rate > 0 else None
+
+
+def _is_variable_rate(average: Optional[Fraction], real: Optional[Fraction]) -> bool:
+    if average is None or real is None:
+        return False
+    largest = max(float(average), float(real))
+    if largest <= 0:
+        return False
+    return abs(float(average) - float(real)) / largest > 0.005
+
+
+def choose_compatible_frame_rate(source_rate: Fraction, max_fps: float) -> Fraction:
+    """Pick the highest standard rate that preserves cadence where practical."""
+    available = [rate for rate in _COMMON_FRAME_RATES if float(rate) <= max_fps + 1e-6]
+
+    if float(source_rate) > max_fps + 1e-6:
+        for candidate in available:
+            quotient = source_rate / candidate
+            if quotient.denominator == 1 and quotient >= 2:
+                return candidate
+        if available:
+            return available[0]
+        return Fraction(max(1, int(max_fps))).limit_denominator(1001)
+
+    if available:
+        return min(available, key=lambda candidate: abs(float(candidate - source_rate)))
+    return source_rate
+
+
+def _frame_macroblocks(width: int, height: int) -> int:
+    return math.ceil(width / 16.0) * math.ceil(height / 16.0)
+
+
+def _fps_limit(width: int, height: int, level: int = 41) -> float:
+    _, max_mbps = H264_LEVEL_LIMITS[level]
+    macroblocks = _frame_macroblocks(width, height)
+    if macroblocks <= 0:
+        return 0.0
+    return min(float(HISENSE_SPECS["max_fps"]), max_mbps / macroblocks)
+
+
+def _summarize_error(text: str, limit: int = 700) -> str:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return "no diagnostic output"
+    summary = " | ".join(lines[-5:])
+    return summary[-limit:]
+
+
+def _format_bytes(value: float) -> str:
+    return f"{value / _MIB:.1f} MiB"
+
+
+def _number(value, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
 
 
 class FFmpegEngine:
-    def __init__(self):
-        self.process = None
-        self._is_cancelled = False
+    def __init__(self, cancel_token: Optional[Cancellation] = None):
+        self.cancel_token = cancel_token or Cancellation()
+        self.last_result = ConversionResult()
+        self.ffmpeg = "ffmpeg"
+        self.ffprobe = "ffprobe"
 
-    def probe(self, input_path):
-        """Return stream metadata dict for an input file, or {} on failure."""
+    # ------------------------------------------------------------------ public API
+    def reset_cancel(self) -> None:
+        self.cancel_token.reset()
+
+    def cancel(self) -> None:
+        self.cancel_token.cancel()
+
+    def probe(self, input_path: str) -> dict:
+        """Return stream metadata for an input file, or {} on failure."""
         try:
-            cmd = [
-                "ffprobe", "-v", "quiet", "-print_format", "json",
-                "-show_format", "-show_streams", input_path,
-            ]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, check=True,
-            )
-            import json
-            return json.loads(result.stdout)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"Failed to probe {input_path}: {exc}")
+            return self._probe_checked(input_path)
+        except ProcessCancelled:
+            return {}
+        except ProcessError as exc:
+            self._log_error(f"Failed to probe {input_path}: {exc} {_summarize_error(exc.stderr)}")
             return {}
 
-    def get_duration(self, input_path):
-        """Get video duration in seconds using ffprobe."""
+    def get_duration(self, input_path: str) -> float:
         try:
-            cmd = [
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", input_path,
-            ]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, check=True,
-            )
-            return float(result.stdout.strip())
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"Failed to get duration for {input_path}: {exc}")
+            return self._duration_from_probe(self._probe_checked(input_path))
+        except ProcessCancelled:
+            return 0.0
+        except ProcessError as exc:
+            self._log_error(f"Failed to get duration for {input_path}: {exc}")
             return 0.0
 
-    def build_command(self, input_path, output_path, preset_name, hdr=None,
-                      deinterlace=False):
-        """Build the FFmpeg argument list for a Hisense-compatible MP4."""
-        preset_cfg = PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"])
+    def build_command(
+        self,
+        input_path: str,
+        output_path: str,
+        preset_name: str,
+        hdr=None,
+        deinterlace: bool = False,
+    ) -> list[str]:
+        """Build a direct transcode command (kept for API compatibility/tests).
 
+        The encoding pipeline itself uses planning to choose remux/hybrid/
+        transcode plus temporary files.  This public helper still returns a
+        complete transcode argument list.
+        """
+        preset_cfg = PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"])
         if hdr is None:
             hdr = detect_hdr(self.probe(input_path))
-
         vf = build_filter_graph(
-            detect_hdr_flag=hdr,
+            detect_hdr_flag=bool(hdr),
             scale_to_1080p=True,
             deinterlace=deinterlace,
         )
-
         return [
-            "ffmpeg", "-hide_banner", "-nostdin", "-y",
-            "-i", input_path,
+            self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+            "-progress", "pipe:1", "-nostats", "-xerror",
+            "-protocol_whitelist", "file,crypto,data", "-i", input_path,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-c:v", HISENSE_SPECS["video_codec"],
             "-profile:v", HISENSE_SPECS["video_profile"],
@@ -73,7 +210,7 @@ class FFmpegEngine:
             "-pix_fmt", HISENSE_SPECS["pixel_format"],
             "-crf", str(preset_cfg["crf"]),
             "-preset", preset_cfg["preset"],
-            "-threads", "2",  # tuned for i5-6200U (2c/4t) + 4GB RAM
+            "-threads", "2",
             "-vf", vf,
             "-c:a", HISENSE_SPECS["audio_codec"],
             "-b:a", HISENSE_SPECS["audio_bitrate"],
@@ -84,59 +221,420 @@ class FFmpegEngine:
             output_path,
         ]
 
-    def encode(self, input_path, output_path, preset_name="Balanced (Recommended)",
-               progress_callback=None, hdr=None, deinterlace=False):
-        self._is_cancelled = False
-        duration = self.get_duration(input_path)
-        cmd = self.build_command(input_path, output_path, preset_name, hdr, deinterlace)
+    def encode(
+        self,
+        input_path: str,
+        output_path: str,
+        preset_name: str = "Balanced (Recommended)",
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        hdr=None,
+        deinterlace: bool = False,
+        status_callback: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Convert, validate and atomically publish one output.
 
-        logger.info(f"Starting encoding: {' '.join(cmd)}")
+        Cancellation is sticky for the duration of a job; QueueManager resets it
+        before starting a new batch.  A caller using the engine directly after a
+        cancelled/failed job should call ``reset_cancel()`` before the next job.
+        """
+        result = ConversionResult()
+        self.last_result = result
+        temp_path: Optional[str] = None
 
         try:
-            self.process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                universal_newlines=True, encoding="utf-8", errors="replace",
+            self._raise_if_cancelled()
+            if not input_path or not os.path.isfile(input_path):
+                raise ProcessError(f"Input media is not a readable local file: {input_path}")
+            input_size = os.path.getsize(input_path)
+            if input_size <= 0:
+                raise ProcessError("Input media file is empty.")
+
+            self._emit_status(status_callback, "Probing")
+            probe_data = self._probe_checked(input_path)
+            duration = self._duration_from_probe(probe_data)
+            plan = self._build_plan(
+                input_path, probe_data, preset_name, hdr, deinterlace, duration
             )
+            result.duration = duration
+            result.mode = plan["mode"]
+            result.notices = list(plan["notices"])
 
-            time_regex = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}\.\d{2})")
+            destination = os.path.abspath(output_path)
+            destination_dir = os.path.dirname(destination)
+            if not os.path.isdir(destination_dir):
+                raise ProcessError(f"Destination folder does not exist: {destination_dir}")
 
-            assert self.process.stdout is not None
-            for line in self.process.stdout:
-                if self._is_cancelled:
-                    self.process.terminate()
-                    break
-                match = time_regex.search(line)
-                if match and duration > 0:
-                    h, m, s = map(float, match.groups())
-                    current = h * 3600 + m * 60 + s
-                    progress = min(1.0, current / duration)
-                    if progress_callback:
-                        progress_callback(progress, line.strip())
+            final_candidate = unique_output_path(destination, input_path)
+            required = self._required_disk_space(input_size, plan["remux"])
+            free = available_bytes(destination_dir)
+            if free < required:
+                raise ProcessError(
+                    f"Not enough free disk space: need {_format_bytes(required)}, "
+                    f"have {_format_bytes(free)}."
+                )
 
-            rc = self.process.wait()
+            temp_path = create_temp_output(final_candidate)
+            command = self._build_plan_command(input_path, temp_path, plan)
+            self._logger().info("Starting %s", plan["mode"])
 
-            if self._is_cancelled:
-                logger.info("Encoding cancelled by user.")
-                if os.path.exists(output_path):
-                    os.remove(output_path)
-                return False
+            self._emit_status(status_callback, "Encoding")
+            watchdog = self._make_disk_watchdog(destination_dir)
+            returncode, stderr = run_ffmpeg(
+                command,
+                cancel=self.cancel_token,
+                duration=duration,
+                progress_callback=progress_callback,
+                stall_timeout=_ENCODE_STALL_TIMEOUT,
+                watchdog=watchdog,
+                watchdog_interval=2.0,
+            )
+            if returncode != 0:
+                raise ProcessError(
+                    f"FFmpeg failed with exit code {returncode}: {_summarize_error(stderr)}",
+                    stderr=stderr,
+                )
 
-            if rc == 0:
-                logger.info(f"Encoding successful: {output_path}")
-                return True
+            self._raise_if_cancelled()
+            self._emit_status(status_callback, "Validating")
+            valid, message = validate_output(
+                temp_path,
+                expected_duration=duration,
+                cancel_token=self.cancel_token,
+                ffprobe_bin=self.ffprobe,
+                ffmpeg_bin=self.ffmpeg,
+                stall_timeout=_VALIDATE_STALL_TIMEOUT,
+            )
+            if not valid:
+                raise ProcessError(f"Output validation failed: {message}")
+            if result.mode.startswith("Remux"):
+                self._logger().info("Validation passed for lossless remux output.")
 
-            logger.error(f"FFmpeg exited with code {rc}")
+            self._raise_if_cancelled()
+            final_path = publish_no_replace(temp_path, final_candidate, input_path)
+            temp_path = None
+            result.success = True
+            result.output_path = final_path
+            result.message = plan["mode"]
+            self._logger().info("Completed %s: %s", plan["mode"], final_path)
+            return True
+        except ProcessCancelled:
+            result.cancelled = True
+            result.message = "Cancelled."
+            self._logger().info("Conversion cancelled.")
             return False
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"Encoding exception: {exc}")
+        except ProcessError as exc:
+            result.message = str(exc)
+            self._logger().error("Conversion failed: %s", result.message)
+            return False
+        except OSError as exc:
+            result.message = f"File operation failed: {exc}"
+            self._logger().error("Conversion failed: %s", result.message)
+            return False
+        except Exception as exc:  # keep the worker alive on unexpected errors
+            result.message = f"Unexpected conversion error: {exc}"
+            self._logger().error("Conversion failed: %s", result.message)
             return False
         finally:
-            self.process = None
+            if temp_path:
+                remove_owned_temp(temp_path)
 
-    def cancel(self):
-        self._is_cancelled = True
-        if self.process:
+    # ------------------------------------------------------------------ probing
+    def _raise_if_cancelled(self) -> None:
+        if self.cancel_token.is_set():
+            raise ProcessCancelled("Operation cancelled.")
+
+    def _probe_checked(self, input_path: str) -> dict:
+        self._raise_if_cancelled()
+        if not os.path.isfile(input_path):
+            raise ProcessError(f"Input media is not a readable local file: {input_path}")
+        command = [
+            self.ffprobe,
+            "-v", "error",
+            "-print_format", "json",
+            "-show_format", "-show_streams",
+            "-protocol_whitelist", "file,crypto,data",
+            input_path,
+        ]
+        returncode, stdout, stderr = run_capture(
+            command, cancel=self.cancel_token, timeout=_PROBE_TIMEOUT
+        )
+        if returncode != 0:
+            raise ProcessError(
+                f"ffprobe failed with exit code {returncode}: {_summarize_error(stderr)}",
+                stderr=stderr,
+            )
+        try:
+            data = json.loads(stdout)
+        except (TypeError, ValueError) as exc:
+            raise ProcessError(f"ffprobe returned invalid metadata: {exc}") from exc
+        if not isinstance(data, dict) or not data.get("streams"):
+            raise ProcessError("ffprobe found no media streams; the input is unsupported or damaged.")
+        return data
+
+    def _duration_from_probe(self, data: dict) -> float:
+        values = [_number((data.get("format") or {}).get("duration"))]
+        for stream in data.get("streams", []):
+            values.append(_number(stream.get("duration")))
+        durations = [value for value in values if value > 0]
+        return max(durations) if durations else 0.0
+
+    # ------------------------------------------------------------------ planning
+    def _build_plan(
+        self,
+        input_path: str,
+        probe_data: dict,
+        preset_name: str,
+        hdr,
+        deinterlace: bool,
+        duration: float,
+    ) -> dict:
+        streams = probe_data.get("streams", [])
+        video_streams = [s for s in streams if s.get("codec_type") == "video"]
+        if not video_streams:
+            raise ProcessError("Input has no video stream.")
+        video = video_streams[0]
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        audio = audio_streams[0] if audio_streams else None
+        subtitle_count = sum(1 for s in streams if s.get("codec_type") == "subtitle")
+
+        if duration <= 0:
+            raise ProcessError("Could not determine the input duration; refusing to report success.")
+
+        width = int(video.get("width") or 0)
+        height = int(video.get("height") or 0)
+        if width <= 0 or height <= 0:
+            raise ProcessError("Input video has invalid dimensions.")
+
+        hdr_detected = detect_hdr(probe_data)
+        if hdr is not None:
+            hdr_detected = bool(hdr)
+
+        average_rate = _parse_rate(video.get("avg_frame_rate"))
+        real_rate = _parse_rate(video.get("r_frame_rate"))
+        source_rate = average_rate or real_rate
+        if source_rate is None:
+            raise ProcessError("Could not determine the input frame rate.")
+        variable_rate = _is_variable_rate(average_rate, real_rate)
+
+        rotation = get_rotation(video)
+        shown_width, shown_height = display_dimensions(video)
+        output_width, output_height = fit_output_dimensions(
+            shown_width, shown_height,
+            HISENSE_SPECS["max_width"], HISENSE_SPECS["max_height"],
+        )
+        max_output_fps = _fps_limit(output_width, output_height, 41)
+
+        target_fps: Optional[Fraction] = None
+        if variable_rate or float(source_rate) > max_output_fps + 1e-6:
+            target_fps = choose_compatible_frame_rate(source_rate, max_output_fps)
+
+        video_copy = self._can_copy_video(
+            video, hdr_detected, deinterlace, variable_rate, float(source_rate),
+            rotation, width, height,
+        )
+
+        audio_copy = self._can_copy_audio(audio) if audio is not None else False
+        silent_audio = audio is None
+
+        if video_copy and audio_copy:
+            mode = "Remux (lossless video and audio copy)"
+        elif video_copy and silent_audio:
+            mode = "Hybrid (video copied; silent audio added)"
+        elif video_copy:
+            mode = "Hybrid (video copied; audio re-encoded)"
+        elif audio_copy:
+            mode = "Hybrid (video re-encoded; audio copied)"
+        elif silent_audio:
+            mode = "Transcode (video re-encoded; silent audio added)"
+        else:
+            mode = "Transcode (video and audio re-encoded)"
+
+        notices: list[str] = []
+        if hdr_detected:
+            notices.append("HDR input was tone-mapped to SDR BT.709.")
+        if target_fps is not None:
+            notices.append(
+                f"Frame rate was reduced to {float(target_fps):g} fps for H.264 Level 4.1 compatibility."
+            )
+        if silent_audio:
+            notices.append("No audio was present; silent stereo AAC was added.")
+        elif len(audio_streams) > 1:
+            notices.append("Additional audio tracks were removed.")
+        if subtitle_count:
+            notices.append("Subtitle tracks were removed.")
+
+        return {
+            "video": video,
+            "audio": audio,
+            "video_copy": video_copy,
+            "audio_copy": audio_copy,
+            "silent_audio": silent_audio,
+            "hdr": hdr_detected,
+            "deinterlace": bool(deinterlace),
+            "fps": target_fps,
+            "mode": mode,
+            "notices": notices,
+            "duration": duration,
+            "remux": video_copy and audio_copy,
+            "rotation": rotation,
+            "preset": PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"]),
+        }
+
+    def _can_copy_video(
+        self,
+        video: dict,
+        hdr: bool,
+        deinterlace: bool,
+        variable_rate: bool,
+        source_rate: float,
+        rotation: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        if hdr or deinterlace or rotation:
+            return False
+        if video.get("codec_name") != "h264":
+            return False
+        if str(video.get("profile", "")).lower() != "high":
+            return False
+        if video.get("pix_fmt") != HISENSE_SPECS["pixel_format"]:
+            return False
+        if width > HISENSE_SPECS["max_width"] or height > HISENSE_SPECS["max_height"]:
+            return False
+        if variable_rate:
+            return False
+        level = int(video.get("level") or 0)
+        limits = H264_LEVEL_LIMITS.get(level)
+        if limits is None or level > 41:
+            return False
+        max_frame_size, max_mbps = limits
+        macroblocks = _frame_macroblocks(width, height)
+        if macroblocks > max_frame_size:
+            return False
+        if source_rate * macroblocks > max_mbps:
+            return False
+        if source_rate > HISENSE_SPECS["max_fps"] + 1e-6:
+            return False
+        return True
+
+    def _can_copy_audio(self, audio: Optional[dict]) -> bool:
+        if audio is None:
+            return False
+        if audio.get("codec_name") != HISENSE_SPECS["audio_codec"]:
+            return False
+        if str(audio.get("profile", "")).lower() != "lc":
+            return False
+        if int(audio.get("channels") or 0) != HISENSE_SPECS["audio_channels"]:
+            return False
+        if int(audio.get("sample_rate") or 0) != HISENSE_SPECS["audio_sample_rate"]:
+            return False
+        # AAC-LC stereo 48 kHz is compatible regardless of its nominal bitrate.
+        # Copying it avoids a lossy generation; FFmpeg's encoder target remains
+        # 192 kbit/s whenever re-encoding is actually required.
+        return True
+
+    # ------------------------------------------------------------------ command building
+    def _progress_prefix(self) -> list[str]:
+        return [
+            self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-progress", "pipe:1", "-nostats", "-xerror", "-y",
+        ]
+
+    def _input_args(self, input_path: str) -> list[str]:
+        return ["-protocol_whitelist", "file,crypto,data", "-i", input_path]
+
+    def _build_plan_command(self, input_path: str, temp_path: str, plan: dict) -> list[str]:
+        command = self._progress_prefix()
+        command.extend(self._input_args(input_path))
+        if plan["silent_audio"]:
+            command.extend([
+                "-f", "lavfi", "-t", f"{plan['duration']:.6f}", "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+            ])
+
+        command.extend(["-map", "0:v:0"])
+        if plan["silent_audio"]:
+            command.extend(["-map", "1:a:0"])
+        elif plan["audio"] is not None:
+            command.extend(["-map", "0:a:0"])
+
+        if plan["video_copy"]:
+            command.extend(["-c:v", "copy"])
+        else:
+            preset_cfg = plan["preset"]
+            fps = plan.get("fps")
+            video_filter = build_filter_graph(
+                detect_hdr_flag=plan["hdr"],
+                scale_to_1080p=True,
+                deinterlace=plan["deinterlace"],
+                fps=fps if fps is not None else 0,
+            )
+            command.extend([
+                "-c:v", HISENSE_SPECS["video_codec"],
+                "-profile:v", HISENSE_SPECS["video_profile"],
+                "-level", HISENSE_SPECS["video_level"],
+                "-pix_fmt", HISENSE_SPECS["pixel_format"],
+                "-crf", str(preset_cfg["crf"]),
+                "-preset", preset_cfg["preset"],
+                "-threads", "2",
+                "-vf", video_filter,
+            ])
+
+        if plan["audio_copy"]:
+            command.extend(["-c:a", "copy"])
+        else:
+            command.extend([
+                "-c:a", HISENSE_SPECS["audio_codec"],
+                "-b:a", HISENSE_SPECS["audio_bitrate"],
+                "-ac", str(HISENSE_SPECS["audio_channels"]),
+                "-ar", str(HISENSE_SPECS["audio_sample_rate"]),
+            ])
+            if plan["silent_audio"]:
+                command.append("-shortest")
+
+        command.extend([
+            "-max_muxing_queue_size", "1024",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            temp_path,
+        ])
+        return command
+
+    # ------------------------------------------------------------------ disks/helpers
+    def _required_disk_space(self, input_size: int, remux: bool) -> int:
+        # Conservative practical estimates: temp output + a faststart allowance
+        # + a safety reserve.  During encoding free space is monitored separately.
+        estimate = input_size * (1.05 if remux else 2.0)
+        with_overhead = max(_DISK_MINIMUM, estimate + _DISK_FASTSTART_ALLOWANCE)
+        return int(with_overhead + _DISK_SAFETY_MARGIN)
+
+    def _make_disk_watchdog(self, destination_dir: str):
+        def watchdog() -> Optional[str]:
             try:
-                self.process.terminate()
-            except Exception:  # noqa: BLE001
-                pass
+                free = shutil.disk_usage(destination_dir).free
+            except OSError as exc:
+                return f"Could not check free disk space during conversion: {exc}"
+            if free < _DISK_WATCH_FLOOR:
+                return (
+                    "Free disk space fell below "
+                    f"{_format_bytes(_DISK_WATCH_FLOOR)}; stopping to protect the output."
+                )
+            return None
+
+        return watchdog
+
+    def _emit_status(self, callback, message: str) -> None:
+        if callback is None:
+            return
+        try:
+            callback(message)
+        except Exception:
+            pass
+
+    def _logger(self):
+        from src.reliability import logger
+
+        return logger
+
+    def _log_error(self, message: str) -> None:
+        self._logger().error(message)

@@ -1,10 +1,11 @@
 """
-Reliability, logging, and error handling for HisenseConverter.
+Reliability, logging, and disk-space helpers for HisenseConverter.
 """
 import logging
 import os
 import shutil
 import sys
+
 
 def setup_logger():
     logger = logging.getLogger("HisenseConverter")
@@ -16,16 +17,27 @@ def setup_logger():
         logger.addHandler(handler)
     return logger
 
+
 logger = setup_logger()
 
-def check_disk_space(output_path, required_bytes=1024*1024*100):
-    """Check if destination directory has enough free disk space."""
-    try:
-        dir_name = os.path.dirname(os.path.abspath(output_path))
-        if not os.path.exists(dir_name):
-            dir_name = os.path.dirname(dir_name)
-        total, used, free = shutil.disk_usage(dir_name)
-        return free >= required_bytes
-    except Exception as e:
-        logger.warning(f"Could not check disk space: {e}")
-        return True
+
+def _space_check_path(path: str) -> str:
+    target = os.path.abspath(path)
+    if os.path.isdir(target):
+        return target
+    parent = os.path.dirname(target)
+    while parent and not os.path.isdir(parent):
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+    return parent or os.getcwd()
+
+
+def available_bytes(path: str) -> int:
+    """Return free bytes for the filesystem containing ``path``.
+
+    Raises OSError when the location cannot be inspected so callers can fail
+    safely instead of silently assuming there is enough space.
+    """
+    return shutil.disk_usage(_space_check_path(path)).free
