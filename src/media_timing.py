@@ -34,6 +34,35 @@ def declared_timing(stream: dict) -> StreamTiming | None:
     return StreamTiming(number(stream.get("start_time")), duration, frame_count or None)
 
 
+def measure_audio_coverage(
+    path: str, audio: dict, *, ffprobe: str, cancel: Cancellation, stall_timeout: float,
+) -> float:
+    """Count decoded audio samples even when stream timestamps span gaps."""
+    rate = number(audio.get("sample_rate"))
+    if rate is None or rate <= 0:
+        raise ProcessError("Could not establish the source audio sample rate.")
+    samples = 0
+
+    def observe(line: str) -> bool:
+        key, _, value = line.partition("=")
+        if key != "nb_samples" or not value.isdecimal():
+            return False
+        nonlocal samples
+        samples += int(value)
+        return True
+
+    command = [
+        ffprobe, "-v", "error", "-err_detect", "explode", "-select_streams", str(audio["index"]),
+        "-show_frames", "-show_entries", "frame=nb_samples", "-of", "default=nw=1",
+        "-protocol_whitelist", "file,crypto,data", path,
+    ]
+    code, errors = run_ffmpeg(command, cancel=cancel, stall_timeout=stall_timeout, stdout_observer=observe)
+    if code or errors or samples <= 0:
+        details = " | ".join(errors.splitlines()[-5:])[-700:]
+        raise ProcessError(f"Could not establish decoded source audio coverage: {details or 'no usable samples'}")
+    return samples / rate
+
+
 class _DecodedTiming:
     def __init__(self, stream: dict):
         self.start = math.inf

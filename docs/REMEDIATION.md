@@ -15,6 +15,22 @@
   AAC priming/padding and frame rounding receive a small timing allowance.
 - The bounded synthetic run for this checkpoint passed all 77 tests, including
   the original 69 and eight new timing/container cases.
+- H.264 copy eligibility and publication now both inspect sequence headers,
+  coded dimensions, the decoded-picture buffer, reference and reorder limits,
+  signalled bitrate and buffer schedules, actual packet cadence and size,
+  and slice rate. Unsupported or unverified copy candidates receive a video
+  transcode at High Quality settings. Compatible audio can still be copied.
+  New encodes use level-specific reference and bitrate/buffer limits. The
+  checks use [H.264 Annex A limits](https://www.itu.int/rec/T-REC-H.264).
+- The decoder sample count catches missing audio inside a stream whose start
+  and end timestamps still span the expected duration. Conversion compares
+  this count with the selected source so deliberate gaps can be preserved.
+- The H.264 checks and full decode do not constitute a formal bitstream
+  conformance test. FFmpeg's header trace does not expose each macroblock's
+  motion vectors or independently simulate every signalled HRD schedule.
+  Physical playback and long-duration performance remain unverified.
+- Final bounded synthetic run: **81 passed in 80.49 seconds**, with no failures
+  or skips. This includes all 69 original tests and 12 follow-up cases.
 
 **Baseline:** audit of commit `fd6f748` (tag `v1.0.0`)
 

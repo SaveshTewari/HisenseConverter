@@ -102,3 +102,16 @@ def test_conversion_preserves_intentionally_short_delayed_audio(tmp_path):
     assert float(audio["duration"]) == pytest.approx(0.5, abs=0.1)
     assert float(audio["start_time"]) == pytest.approx(0.45, abs=0.1)
     assert stream_packets(output, "a:0") == stream_packets(mkv, "a:0")
+
+
+def test_audio_gap_is_accepted_only_when_it_matches_the_source(tmp_path):
+    source = compatible_source(tmp_path / "source.mp4", duration=2)
+    gapped = tmp_path / "gapped.mp4"
+    run_ffmpeg("-i", source, "-c:v", "copy", "-af", r"aselect=not(between(t\,0.5\,1.5))",
+               "-c:a", "aac", "-movflags", "+faststart", gapped)
+    audio = probe_media(gapped)["streams"][1]
+    assert float(audio["duration"]) == pytest.approx(2, abs=0.1)
+    valid, message = validate_output(str(gapped), expected_duration=2)
+    assert not valid and "audio" in message.lower(), message
+    output = convert(gapped, tmp_path / "out.mp4").output_path
+    assert stream_packets(output, "a:0") == stream_packets(gapped, "a:0")

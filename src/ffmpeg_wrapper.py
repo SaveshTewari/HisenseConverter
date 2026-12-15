@@ -23,6 +23,7 @@ from src.file_safety import (
     remove_owned_temp,
     unique_output_path,
 )
+from src.h264_level import inspect_h264_level, level_41_vbv_args, max_dpb_frames
 from src.media_filters import (
     build_filter_graph,
     detect_hdr,
@@ -30,7 +31,7 @@ from src.media_filters import (
     fit_output_dimensions,
     get_rotation,
 )
-from src.media_timing import StreamTiming, declared_timing, measure_decoded
+from src.media_timing import StreamTiming, declared_timing, measure_audio_coverage, measure_decoded
 from src.process_runner import (
     Cancellation,
     ProcessCancelled,
@@ -49,6 +50,7 @@ _DISK_WATCH_FLOOR = 128 * _MIB
 _PROBE_TIMEOUT = 30.0
 _ENCODE_STALL_TIMEOUT = 180.0
 _VALIDATE_STALL_TIMEOUT = 180.0
+_PRESET_REFERENCES = {"veryfast": 1, "medium": 3, "slow": 5}
 
 _COMMON_FRAME_RATES = (
     Fraction(60),
@@ -443,17 +445,37 @@ class FFmpegEngine:
                 if timing is not None:
                     measured[kind].duration = timing.duration
             expected_streams = measured
+        elif audio is not None:
+            expected_streams["audio"].sample_seconds = measure_audio_coverage(
+                input_path, audio, ffprobe=self.ffprobe, cancel=self.cancel_token,
+                stall_timeout=_PROBE_TIMEOUT,
+            )
 
         # Elementary video without timestamps must be encoded to create a timed MP4 track.
-        video_copy = video.get("start_time") not in (None, "N/A") and self._can_copy_video(
+        copy_candidate = video.get("start_time") not in (None, "N/A") and self._can_copy_video(
             video, hdr_detected, deinterlace, variable_rate, float(source_rate),
             rotation, width, height,
         )
+        copy_error = None
+        preset = PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"])
+        if copy_candidate:
+            copy_error = inspect_h264_level(
+                input_path, video, ffmpeg=self.ffmpeg, cancel=self.cancel_token,
+                stall_timeout=_ENCODE_STALL_TIMEOUT,
+            )
+            if copy_error:
+                preset = PRESETS["High Quality"]
+                if "packet cadence" in copy_error:
+                    target_fps = choose_compatible_frame_rate(source_rate, max_output_fps)
+        video_copy = copy_candidate and copy_error is None
+        if not video_copy and video.get("field_order") not in (None, "unknown", "progressive"):
+            deinterlace = True
 
         audio_copy = self._can_copy_audio(audio) if audio is not None else False
         silent_audio = audio is None
         if silent_audio:
-            expected_streams["audio"] = StreamTiming(None, expected_streams["video"].duration)
+            silent_duration = expected_streams["video"].duration
+            expected_streams["audio"] = StreamTiming(None, silent_duration, sample_seconds=silent_duration)
 
         if video_copy and audio_copy:
             mode = "Remux (lossless video and audio copy)"
@@ -471,6 +493,8 @@ class FFmpegEngine:
         notices: list[str] = []
         if duration <= 0:
             notices.append("Source duration metadata was unavailable; completeness was checked by decoding the selected streams.")
+        if copy_error:
+            notices.append(f"Re-encoded video with High Quality settings. {copy_error}")
         if hdr_detected:
             notices.append("HDR input was tone-mapped to SDR BT.709.")
         if target_fps is not None:
@@ -499,7 +523,9 @@ class FFmpegEngine:
             "expected_streams": expected_streams,
             "remux": video_copy and audio_copy,
             "rotation": rotation,
-            "preset": PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"]),
+            "preset": preset,
+            "references": min(_PRESET_REFERENCES[preset["preset"]],
+                              max_dpb_frames(41, _frame_macroblocks(output_width, output_height))),
         }
 
     def _can_copy_video(
@@ -598,6 +624,8 @@ class FFmpegEngine:
                 "-pix_fmt", HISENSE_SPECS["pixel_format"],
                 "-crf", str(preset_cfg["crf"]),
                 "-preset", preset_cfg["preset"],
+                "-refs", str(plan["references"]),
+                *level_41_vbv_args(),
                 "-threads", "2",
                 "-vf", video_filter, "-fps_mode", "passthrough",
             ])

@@ -15,6 +15,7 @@ from fractions import Fraction
 from typing import Optional
 
 from src.compatibility import H264_LEVEL_LIMITS, HISENSE_SPECS
+from src.h264_level import inspect_h264_level
 from src.media_filters import detect_hdr, display_dimensions, get_rotation
 from src.media_timing import StreamTiming, declared_timing, measure_decoded
 from src.process_runner import (
@@ -246,6 +247,12 @@ def validate_output(
     if audio_bitrate <= 0:
         return False, "Audio bitrate could not be determined."
 
+    level_error = inspect_h264_level(
+        file_path, video, ffmpeg=ffmpeg_bin, cancel=cancel_token, stall_timeout=stall_timeout,
+    )
+    if level_error:
+        return False, level_error
+
     try:
         decoded = measure_decoded(
             file_path, video, audio, ffmpeg=ffmpeg_bin, cancel=cancel_token, stall_timeout=stall_timeout,
@@ -264,7 +271,8 @@ def validate_output(
         if expected_streams is not None:
             expected = expected_streams[kind]
         elif expected_duration is not None and expected_duration > 0:
-            expected = StreamTiming(None, expected_duration)
+            expected = StreamTiming(None, expected_duration,
+                                    sample_seconds=expected_duration if kind == "audio" else None)
         else:
             continue
         error = _timing_error(kind, decoded[kind], expected, preserve_video_count)
