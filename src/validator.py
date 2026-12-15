@@ -16,12 +16,12 @@ from typing import Optional
 
 from src.compatibility import H264_LEVEL_LIMITS, HISENSE_SPECS
 from src.media_filters import detect_hdr, display_dimensions, get_rotation
+from src.media_timing import StreamTiming, declared_timing, measure_decoded
 from src.process_runner import (
     Cancellation,
     ProcessCancelled,
     ProcessError,
     run_capture,
-    run_ffmpeg,
 )
 
 
@@ -48,8 +48,13 @@ def _number(value) -> float:
     return result if math.isfinite(result) else 0.0
 
 
-def _top_level_atoms(path: str) -> list[str]:
+_MP4_BRANDS = {b"isom", b"mp41", b"mp42", b"avc1", b"M4V ", b"MSNV"}
+_MP4_BRANDS.update(f"iso{version}".encode() for version in range(2, 10))
+
+
+def _mp4_structure(path: str) -> tuple[list[str], bytes | None]:
     atoms: list[str] = []
+    major_brand = None
     file_size = os.path.getsize(path)
     with open(path, "rb") as handle:
         while handle.tell() + 8 <= file_size:
@@ -68,14 +73,35 @@ def _top_level_atoms(path: str) -> list[str]:
             elif size == 0:
                 size = file_size - handle.tell() + 8
             if size < header_size or handle.tell() + (size - header_size) > file_size:
-                break
+                return [], None
             atoms.append(atom_type)
-            handle.seek(size - header_size, 1)
-    return atoms
+            end = handle.tell() + size - header_size
+            if atom_type == "ftyp":
+                if major_brand is not None or size < header_size + 8:
+                    return [], None
+                major_brand = handle.read(4)
+            handle.seek(end)
+        if handle.tell() != file_size:
+            return [], None
+    return atoms, major_brand
 
 
 def _duration_tolerance(expected_duration: float) -> float:
-    return max(0.5, min(5.0, expected_duration * 0.01))
+    return max(0.10, min(0.25, expected_duration * 0.02))
+
+
+def _timing_error(kind: str, actual: StreamTiming, expected: StreamTiming,
+                  preserve_video_count: bool) -> str | None:
+    tolerance = _duration_tolerance(expected.duration)
+    if abs(actual.duration - expected.duration) > tolerance:
+        return (f"{kind.title()} duration {actual.duration:.3f}s differs from expected "
+                f"{expected.duration:.3f}s by more than {tolerance:.3f}s.")
+    if preserve_video_count and expected.frames is not None and actual.frames != expected.frames:
+        return f"Video has {actual.frames} decoded frames, expected {expected.frames}."
+    if expected.sample_seconds is not None and actual.sample_seconds is not None:
+        if abs(actual.sample_seconds - expected.sample_seconds) > tolerance:
+            return "Audio decoded sample coverage differs from the source."
+    return None
 
 
 def validate_output(
@@ -85,6 +111,9 @@ def validate_output(
     ffprobe_bin: str = "ffprobe",
     ffmpeg_bin: str = "ffmpeg",
     stall_timeout: float = 180.0,
+    *,
+    expected_streams: dict[str, StreamTiming] | None = None,
+    preserve_video_count: bool = True,
 ) -> tuple[bool, str]:
     """Validate a candidate output; raise only when the user cancels."""
     if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
@@ -110,7 +139,7 @@ def validate_output(
     except ProcessError as exc:
         return False, f"FFprobe could not inspect the output: {exc}"
 
-    if returncode != 0:
+    if returncode != 0 or stderr.strip():
         return False, f"FFprobe rejected the output: {_summarize_error(stderr)}"
     try:
         data = json.loads(stdout)
@@ -133,10 +162,12 @@ def validate_output(
     format_info = data.get("format", {})
 
     format_name = str(format_info.get("format_name", ""))
-    if "mp4" not in format_name:
+    if "mp4" not in format_name.split(","):
         return False, f"Invalid container: {format_name or 'unknown'} (expected MP4)."
 
-    atoms = _top_level_atoms(file_path)
+    atoms, brand = _mp4_structure(file_path)
+    if brand not in _MP4_BRANDS:
+        return False, "Expected an MP4 file type brand."
     if "moov" not in atoms or "mdat" not in atoms:
         return False, "MP4 structure is incomplete (missing moov or mdat)."
     if atoms.index("moov") > atoms.index("mdat"):
@@ -145,14 +176,6 @@ def validate_output(
     duration = _number(format_info.get("duration"))
     if duration <= 0:
         return False, "Output duration could not be determined."
-    if expected_duration is not None and expected_duration > 0:
-        tolerance = _duration_tolerance(expected_duration)
-        if abs(duration - expected_duration) > tolerance:
-            return (
-                False,
-                f"Output duration {duration:.2f}s differs from expected "
-                f"{expected_duration:.2f}s by more than {tolerance:.2f}s.",
-            )
 
     if video.get("codec_name") != "h264":
         return False, f"Invalid video codec: {video.get('codec_name')} (expected h264)."
@@ -223,30 +246,37 @@ def validate_output(
     if audio_bitrate <= 0:
         return False, "Audio bitrate could not be determined."
 
-    decode_command = [
-        ffmpeg_bin,
-        "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror",
-        "-progress", "pipe:1", "-nostats",
-        "-protocol_whitelist", "file,crypto,data",
-        "-i", file_path,
-        "-map", "0:v:0", "-map", "0:a:0",
-        "-f", "null", "-",
-    ]
     try:
-        decode_rc, decode_stderr = run_ffmpeg(
-            decode_command,
-            cancel=cancel_token,
-            duration=duration,
-            progress_callback=None,
-            stall_timeout=stall_timeout,
+        decoded = measure_decoded(
+            file_path, video, audio, ffmpeg=ffmpeg_bin, cancel=cancel_token, stall_timeout=stall_timeout,
         )
     except ProcessCancelled:
         raise
     except ProcessError as exc:
         return False, f"Output could not be fully decoded: {exc}"
-    if decode_rc != 0:
-        return False, f"Output decode failed: {_summarize_error(decode_stderr)}"
-    if decode_stderr.strip():
-        return False, f"Output decoder reported errors: {_summarize_error(decode_stderr)}"
+    for kind, stream in (("video", video), ("audio", audio)):
+        declared = declared_timing(stream)
+        if declared is None:
+            return False, f"Output {kind} duration is missing."
+        error = _timing_error(kind, decoded[kind], declared, False)
+        if error:
+            return False, error
+        if expected_streams is not None:
+            expected = expected_streams[kind]
+        elif expected_duration is not None and expected_duration > 0:
+            expected = StreamTiming(None, expected_duration)
+        else:
+            continue
+        error = _timing_error(kind, decoded[kind], expected, preserve_video_count)
+        if error:
+            return False, error
+
+    if expected_streams is not None:
+        video_start = expected_streams["video"].start
+        audio_start = expected_streams["audio"].start
+        if video_start is not None and audio_start is not None:
+            output_offset = decoded["audio"].start - decoded["video"].start
+            if abs(output_offset - (audio_start - video_start)) > 0.10:
+                return False, "Output audio/video start offset differs from the source."
 
     return True, "Validation passed successfully."

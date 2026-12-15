@@ -160,16 +160,18 @@ def run_ffmpeg(
     *,
     cancel: Optional[Cancellation],
     duration: float = 0.0,
-    progress_callback: Optional[Callable[[float, str], None]] = None,
+    progress_callback: Optional[Callable[[Optional[float], str], None]] = None,
     stall_timeout: Optional[float] = 180.0,
     watchdog: Optional[Callable[[], Optional[str]]] = None,
     watchdog_interval: float = 2.0,
     max_stderr_lines: int = 200,
+    stderr_observer: Optional[Callable[[str], bool]] = None,
+    stdout_observer: Optional[Callable[[str], bool]] = None,
 ) -> tuple[int, str]:
     """Run an FFmpeg command while parsing ``-progress pipe:1`` output.
 
-    The caller is responsible for putting ``-progress pipe:1 -nostats`` in the
-    command.  Progress is considered to have advanced only when the reported
+    For an FFmpeg progress stream, include ``-progress pipe:1 -nostats``. A data
+    observer can also report advancement. Progress advances when the reported
     output timestamp changes, so a repeatedly printed unchanged timestamp does
     not defeat inactivity detection.  There is no total duration limit for
     legitimate long encodes; only a lack of progress triggers a stall abort.
@@ -203,6 +205,8 @@ def run_ffmpeg(
             assert proc.stdout is not None
             for raw in proc.stdout:
                 line = raw.strip()
+                if stdout_observer is not None and stdout_observer(line):
+                    state["last_advance"] = time.monotonic()
                 if not line.startswith("out_time_us="):
                     continue
                 try:
@@ -217,7 +221,7 @@ def run_ffmpeg(
                     state["last_timestamp_us"] = timestamp_us
                     state["last_advance"] = time.monotonic()
 
-                progress = 0.0
+                progress = None
                 if duration and duration > 0:
                     progress = min(1.0, max(0.0, timestamp_us / 1_000_000.0 / duration))
                 if progress_callback is not None:
@@ -233,7 +237,9 @@ def run_ffmpeg(
         try:
             assert proc.stderr is not None
             for raw in proc.stderr:
-                stderr_tail.append(raw.rstrip("\r\n"))
+                line = raw.rstrip("\r\n")
+                if stderr_observer is None or stderr_observer(line):
+                    stderr_tail.append(line)
         except (OSError, ValueError):
             pass
 

@@ -45,6 +45,7 @@ class HisenseConverterApp:
         self._closing = False
         self._poll_id = None
         self._last_logged_percent = -1
+        self._progress_indeterminate = False
 
         self.input_files = []
         self.output_dir = os.path.join(os.path.expanduser("~"), "Videos", "Hisense")
@@ -280,6 +281,13 @@ class HisenseConverterApp:
             self._last_logged_percent = -1
 
     def _handle_progress(self, progress, line):
+        if progress is None:
+            if not self._progress_indeterminate:
+                self.progress_bar.configure(mode="indeterminate")
+                self.progress_bar.start()
+                self._progress_indeterminate = True
+                self._append_log("Progress: source duration unavailable")
+            return
         try:
             value = min(1.0, max(0.0, float(progress)))
         except (TypeError, ValueError):
@@ -310,10 +318,16 @@ class HisenseConverterApp:
             self._append_log(line)
 
     def _handle_finished(self):
+        if self._progress_indeterminate:
+            self._set_progress(0)
         self._set_running(False)
         self.lbl_files.configure(text="No files selected")
 
     def _set_progress(self, value):
+        if self._progress_indeterminate:
+            self.progress_bar.stop()
+            self.progress_bar.configure(mode="determinate")
+            self._progress_indeterminate = False
         if HAS_CTK:
             self.progress_bar.set(value)
         else:

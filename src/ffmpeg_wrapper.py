@@ -30,6 +30,7 @@ from src.media_filters import (
     fit_output_dimensions,
     get_rotation,
 )
+from src.media_timing import StreamTiming, declared_timing, measure_decoded
 from src.process_runner import (
     Cancellation,
     ProcessCancelled,
@@ -136,14 +137,6 @@ def _format_bytes(value: float) -> str:
     return f"{value / _MIB:.1f} MiB"
 
 
-def _number(value, default: float = 0.0) -> float:
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return default
-    return result if math.isfinite(result) else default
-
-
 class FFmpegEngine:
     def __init__(self, cancel_token: Optional[Cancellation] = None):
         self.cancel_token = cancel_token or Cancellation()
@@ -226,7 +219,7 @@ class FFmpegEngine:
         input_path: str,
         output_path: str,
         preset_name: str = "Balanced (Recommended)",
-        progress_callback: Optional[Callable[[float, str], None]] = None,
+        progress_callback: Optional[Callable[[Optional[float], str], None]] = None,
         hdr=None,
         deinterlace: bool = False,
         status_callback: Optional[Callable[[str], None]] = None,
@@ -252,6 +245,11 @@ class FFmpegEngine:
             self._emit_status(status_callback, "Probing")
             probe_data = self._probe_checked(input_path)
             duration = self._duration_from_probe(probe_data)
+            if duration <= 0 and progress_callback is not None:
+                try:
+                    progress_callback(None, "Measuring selected streams")
+                except Exception:
+                    pass
             plan = self._build_plan(
                 input_path, probe_data, preset_name, hdr, deinterlace, duration
             )
@@ -298,7 +296,8 @@ class FFmpegEngine:
             self._emit_status(status_callback, "Validating")
             valid, message = validate_output(
                 temp_path,
-                expected_duration=duration,
+                expected_streams=plan["expected_streams"],
+                preserve_video_count=plan["fps"] is None,
                 cancel_token=self.cancel_token,
                 ffprobe_bin=self.ffprobe,
                 ffmpeg_bin=self.ffmpeg,
@@ -358,7 +357,7 @@ class FFmpegEngine:
         returncode, stdout, stderr = run_capture(
             command, cancel=self.cancel_token, timeout=_PROBE_TIMEOUT
         )
-        if returncode != 0:
+        if returncode != 0 or stderr.strip():
             raise ProcessError(
                 f"ffprobe failed with exit code {returncode}: {_summarize_error(stderr)}",
                 stderr=stderr,
@@ -371,12 +370,21 @@ class FFmpegEngine:
             raise ProcessError("ffprobe found no media streams; the input is unsupported or damaged.")
         return data
 
+    @staticmethod
+    def _selected_streams(data: dict) -> tuple[dict | None, dict | None]:
+        streams = data.get("streams", [])
+        video = next((stream for stream in streams if stream.get("codec_type") == "video"
+                      and not stream.get("disposition", {}).get("attached_pic")), None)
+        audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+        return video, audio
+
     def _duration_from_probe(self, data: dict) -> float:
-        values = [_number((data.get("format") or {}).get("duration"))]
-        for stream in data.get("streams", []):
-            values.append(_number(stream.get("duration")))
-        durations = [value for value in values if value > 0]
-        return max(durations) if durations else 0.0
+        video, audio = self._selected_streams(data)
+        timings = [declared_timing(stream) for stream in (video, audio) if stream is not None]
+        if not timings or any(timing is None for timing in timings):
+            return 0.0
+        start = min(timing.start or 0.0 for timing in timings)
+        return max((timing.start or 0.0) + timing.duration for timing in timings) - start
 
     # ------------------------------------------------------------------ planning
     def _build_plan(
@@ -389,23 +397,18 @@ class FFmpegEngine:
         duration: float,
     ) -> dict:
         streams = probe_data.get("streams", [])
-        video_streams = [s for s in streams if s.get("codec_type") == "video"]
-        if not video_streams:
+        video, audio = self._selected_streams(probe_data)
+        if video is None:
             raise ProcessError("Input has no video stream.")
-        video = video_streams[0]
         audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
-        audio = audio_streams[0] if audio_streams else None
         subtitle_count = sum(1 for s in streams if s.get("codec_type") == "subtitle")
-
-        if duration <= 0:
-            raise ProcessError("Could not determine the input duration; refusing to report success.")
 
         width = int(video.get("width") or 0)
         height = int(video.get("height") or 0)
         if width <= 0 or height <= 0:
             raise ProcessError("Input video has invalid dimensions.")
 
-        hdr_detected = detect_hdr(probe_data)
+        hdr_detected = detect_hdr({"streams": [video]})
         if hdr is not None:
             hdr_detected = bool(hdr)
 
@@ -428,13 +431,29 @@ class FFmpegEngine:
         if variable_rate or float(source_rate) > max_output_fps + 1e-6:
             target_fps = choose_compatible_frame_rate(source_rate, max_output_fps)
 
-        video_copy = self._can_copy_video(
+        expected_streams = {"video": declared_timing(video)}
+        if audio is not None:
+            expected_streams["audio"] = declared_timing(audio)
+        if any(timing is None or timing.start is None for timing in expected_streams.values()):
+            measured = measure_decoded(
+                input_path, video, audio, ffmpeg=self.ffmpeg, cancel=self.cancel_token,
+                stall_timeout=_VALIDATE_STALL_TIMEOUT,
+            )
+            for kind, timing in expected_streams.items():
+                if timing is not None:
+                    measured[kind].duration = timing.duration
+            expected_streams = measured
+
+        # Elementary video without timestamps must be encoded to create a timed MP4 track.
+        video_copy = video.get("start_time") not in (None, "N/A") and self._can_copy_video(
             video, hdr_detected, deinterlace, variable_rate, float(source_rate),
             rotation, width, height,
         )
 
         audio_copy = self._can_copy_audio(audio) if audio is not None else False
         silent_audio = audio is None
+        if silent_audio:
+            expected_streams["audio"] = StreamTiming(None, expected_streams["video"].duration)
 
         if video_copy and audio_copy:
             mode = "Remux (lossless video and audio copy)"
@@ -450,6 +469,8 @@ class FFmpegEngine:
             mode = "Transcode (video and audio re-encoded)"
 
         notices: list[str] = []
+        if duration <= 0:
+            notices.append("Source duration metadata was unavailable; completeness was checked by decoding the selected streams.")
         if hdr_detected:
             notices.append("HDR input was tone-mapped to SDR BT.709.")
         if target_fps is not None:
@@ -475,6 +496,7 @@ class FFmpegEngine:
             "mode": mode,
             "notices": notices,
             "duration": duration,
+            "expected_streams": expected_streams,
             "remux": video_copy and audio_copy,
             "rotation": rotation,
             "preset": PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"]),
@@ -541,22 +563,22 @@ class FFmpegEngine:
         ]
 
     def _input_args(self, input_path: str) -> list[str]:
-        return ["-protocol_whitelist", "file,crypto,data", "-i", input_path]
+        return ["-err_detect", "explode", "-protocol_whitelist", "file,crypto,data", "-i", input_path]
 
     def _build_plan_command(self, input_path: str, temp_path: str, plan: dict) -> list[str]:
         command = self._progress_prefix()
         command.extend(self._input_args(input_path))
         if plan["silent_audio"]:
             command.extend([
-                "-f", "lavfi", "-t", f"{plan['duration']:.6f}", "-i",
+                "-f", "lavfi", "-t", f"{plan['expected_streams']['video'].duration:.6f}", "-i",
                 "anullsrc=channel_layout=stereo:sample_rate=48000",
             ])
 
-        command.extend(["-map", "0:v:0"])
+        command.extend(["-map", f"0:{plan['video']['index']}"])
         if plan["silent_audio"]:
             command.extend(["-map", "1:a:0"])
         elif plan["audio"] is not None:
-            command.extend(["-map", "0:a:0"])
+            command.extend(["-map", f"0:{plan['audio']['index']}"])
 
         if plan["video_copy"]:
             command.extend(["-c:v", "copy"])
@@ -577,7 +599,7 @@ class FFmpegEngine:
                 "-crf", str(preset_cfg["crf"]),
                 "-preset", preset_cfg["preset"],
                 "-threads", "2",
-                "-vf", video_filter,
+                "-vf", video_filter, "-fps_mode", "passthrough",
             ])
 
         if plan["audio_copy"]:
@@ -589,10 +611,8 @@ class FFmpegEngine:
                 "-ac", str(HISENSE_SPECS["audio_channels"]),
                 "-ar", str(HISENSE_SPECS["audio_sample_rate"]),
             ])
-            if plan["silent_audio"]:
-                command.append("-shortest")
-
         command.extend([
+            "-map_chapters", "-1",
             "-max_muxing_queue_size", "1024",
             "-movflags", "+faststart",
             "-f", "mp4",

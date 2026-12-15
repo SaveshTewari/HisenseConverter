@@ -1,5 +1,21 @@
 # HisenseConverter — Audit Remediation Record
 
+## Follow-up to recovery checkpoint `769bd0a`
+
+- MP4 outputs omit chapters and their generated data tracks. Duration and
+  stream selection ignore discarded subtitles, attachments and other tracks.
+- When selected-track timing is missing, a strict source decode measures the
+  video frame count and audio sample span before conversion. Progress is
+  indeterminate when the selected streams lack duration metadata. A valid raw
+  stream ending at a complete frame boundary cannot be distinguished from a
+  longer recording truncated at that boundary without an external reference.
+- Output validation checks the MP4 file type brand and independently measures
+  decoded video and audio timing, including relative start offsets. It checks
+  each stream against the selected source track or generated silence. Existing
+  AAC priming/padding and frame rounding receive a small timing allowance.
+- The bounded synthetic run for this checkpoint passed all 77 tests, including
+  the original 69 and eight new timing/container cases.
+
 **Baseline:** audit of commit `fd6f748` (tag `v1.0.0`)
 
 **Release:** 1.1.0, remediated in staged commits after the baseline
