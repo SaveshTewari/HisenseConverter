@@ -80,8 +80,10 @@ Final automated run on the target-class host:
 
 ```
 .venv/bin/python -B -m pytest tests -v -p no:cacheprovider
-68 passed in 84.55s
+68 passed in 73.82s
 ```
+
+An earlier identical 68-test run took 84.55s; timings vary with host load.
 
 - 0 failed, 0 skipped, 0 blocked.
 - The original seven tests are included and pass.
