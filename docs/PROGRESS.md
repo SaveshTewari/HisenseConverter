@@ -1,6 +1,10 @@
 # HisenseConverter - Development Progress
 
-## Final status: COMPLETE (2026-12-15)
+> Historical pre-audit development record. The independent audit found
+> material defects in this snapshot. Current verified status, fixes and test
+> evidence are recorded in [REMEDIATION.md](REMEDIATION.md).
+
+## Original status claim: COMPLETE (2026-12-15)
 
 ### Model verification
 - Available model query confirmed identifiers: `google/gemini-4-hydrogen` (highest reasoning variant `xhigh`) and `openrouter/google/gemini-4-hydrogen`.
