@@ -1,0 +1,9 @@
+[project]
+name = "hisenseconverter"
+version = "1.0.0"
+description = "Simple, offline video converter for Hisense 43A6000F"
+requires-python = ">=3.10"
+dependencies = ["customtkinter>=5.2.0", "pytest>=7.0.0"]
+
+[project.scripts]
+hisenseconverter = "src.app:main"
