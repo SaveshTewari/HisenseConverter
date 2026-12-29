@@ -65,7 +65,8 @@ def fit_output_dimensions(width: int, height: int, max_width: int = 1920, max_he
 
 
 def build_filter_graph(detect_hdr_flag: bool = False, scale_to_1080p: bool = True,
-                       deinterlace: bool = False, fps=0) -> str:
+                       deinterlace: bool = False, fps=0,
+                       color_transfer: str | None = None) -> str:
     """Build a comma-separated FFmpeg video filter chain.
 
     The display aspect ratio is deliberately preserved.  In particular, no
@@ -88,9 +89,14 @@ def build_filter_graph(detect_hdr_flag: bool = False, scale_to_1080p: bool = Tru
         filters.append(f"fps={fps}")
 
     if detect_hdr_flag:
-        # HDR10 (PQ / BT.2020) -> SDR BT.709 using zscale + tonemap.
+        # HDR (PQ or HLG / BT.2020) -> SDR BT.709 using zscale + tonemap.
+        # Provide explicit input color fallbacks (pin/tin/min) so HDR sources
+        # missing color-matrix tags still convert cleanly in zimg/zscale.
+        transfer = str(color_transfer or "").lower()
+        tin = "arib-std-b67" if ("arib-std-b67" in transfer or "hlg" in transfer) else "smpte2084"
         filters.append(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            f"zscale=pin=bt2020:tin={tin}:min=bt2020nc:t=linear:npl=100,"
+            "format=gbrpf32le,zscale=pin=bt2020:p=bt709,"
             "tonemap=tonemap=hable:desat=0.0,zscale=t=bt709:m=bt709:r=tv,"
             "format=yuv420p"
         )

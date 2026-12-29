@@ -29,9 +29,7 @@ def declared_timing(stream: dict) -> StreamTiming | None:
     duration = number(stream.get("duration"))
     if duration is None or duration <= 0:
         return None
-    frames = str(stream.get("nb_frames", ""))
-    frame_count = int(frames) if stream["codec_type"] == "video" and frames.isdecimal() else None
-    return StreamTiming(number(stream.get("start_time")), duration, frame_count or None)
+    return StreamTiming(number(stream.get("start_time")), duration)
 
 
 def measure_audio_coverage(

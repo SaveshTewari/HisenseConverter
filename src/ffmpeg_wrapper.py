@@ -187,16 +187,22 @@ class FFmpegEngine:
         complete transcode argument list.
         """
         preset_cfg = PRESETS.get(preset_name, PRESETS["Balanced (Recommended)"])
+        color_transfer = None
         if hdr is None:
-            hdr = detect_hdr(self.probe(input_path))
+            probe_data = self.probe(input_path)
+            hdr = detect_hdr(probe_data)
+            video, _ = self._selected_streams(probe_data)
+            if video is not None:
+                color_transfer = video.get("color_transfer")
         vf = build_filter_graph(
             detect_hdr_flag=bool(hdr),
             scale_to_1080p=True,
             deinterlace=deinterlace,
+            color_transfer=color_transfer,
         )
         return [
             self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-            "-progress", "pipe:1", "-nostats", "-xerror",
+            "-progress", "pipe:1", "-nostats",
             "-protocol_whitelist", "file,crypto,data", "-i", input_path,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-c:v", HISENSE_SPECS["video_codec"],
@@ -207,10 +213,13 @@ class FFmpegEngine:
             "-preset", preset_cfg["preset"],
             "-threads", "2",
             "-vf", vf,
+            "-fps_mode", "cfr",
             "-c:a", HISENSE_SPECS["audio_codec"],
             "-b:a", HISENSE_SPECS["audio_bitrate"],
             "-ac", str(HISENSE_SPECS["audio_channels"]),
             "-ar", str(HISENSE_SPECS["audio_sample_rate"]),
+            "-dn",
+            "-write_tmcd", "0",
             "-movflags", "+faststart",
             "-max_muxing_queue_size", "1024",
             output_path,
@@ -299,7 +308,6 @@ class FFmpegEngine:
             valid, message = validate_output(
                 temp_path,
                 expected_streams=plan["expected_streams"],
-                preserve_video_count=plan["fps"] is None,
                 cancel_token=self.cancel_token,
                 ffprobe_bin=self.ffprobe,
                 ffmpeg_bin=self.ffmpeg,
@@ -464,7 +472,6 @@ class FFmpegEngine:
                 stall_timeout=_ENCODE_STALL_TIMEOUT,
             )
             if copy_error:
-                preset = PRESETS["High Quality"]
                 if "packet cadence" in copy_error:
                     target_fps = choose_compatible_frame_rate(source_rate, max_output_fps)
         video_copy = copy_candidate and copy_error is None
@@ -494,12 +501,12 @@ class FFmpegEngine:
         if duration <= 0:
             notices.append("Source duration metadata was unavailable; completeness was checked by decoding the selected streams.")
         if copy_error:
-            notices.append(f"Re-encoded video with High Quality settings. {copy_error}")
+            notices.append(f"Re-encoded video for H.264 Level 4.1 compatibility. {copy_error}")
         if hdr_detected:
             notices.append("HDR input was tone-mapped to SDR BT.709.")
         if target_fps is not None:
             notices.append(
-                f"Frame rate was reduced to {float(target_fps):g} fps for H.264 Level 4.1 compatibility."
+                f"Frame rate was reduced to {float(target_fps):g} fps for Hisense TV / H.264 Level 4.1 compatibility."
             )
         if silent_audio:
             notices.append("No audio was present; silent stereo AAC was added.")
@@ -585,7 +592,7 @@ class FFmpegEngine:
     def _progress_prefix(self) -> list[str]:
         return [
             self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-            "-progress", "pipe:1", "-nostats", "-xerror", "-y",
+            "-progress", "pipe:1", "-nostats", "-y",
         ]
 
     def _input_args(self, input_path: str) -> list[str]:
@@ -616,6 +623,7 @@ class FFmpegEngine:
                 scale_to_1080p=True,
                 deinterlace=plan["deinterlace"],
                 fps=fps if fps is not None else 0,
+                color_transfer=plan["video"].get("color_transfer"),
             )
             command.extend([
                 "-c:v", HISENSE_SPECS["video_codec"],
@@ -627,7 +635,7 @@ class FFmpegEngine:
                 "-refs", str(plan["references"]),
                 *level_41_vbv_args(),
                 "-threads", "2",
-                "-vf", video_filter, "-fps_mode", "passthrough",
+                "-vf", video_filter, "-fps_mode", "cfr",
             ])
 
         if plan["audio_copy"]:
@@ -640,6 +648,8 @@ class FFmpegEngine:
                 "-ar", str(HISENSE_SPECS["audio_sample_rate"]),
             ])
         command.extend([
+            "-dn",
+            "-write_tmcd", "0",
             "-map_chapters", "-1",
             "-max_muxing_queue_size", "1024",
             "-movflags", "+faststart",

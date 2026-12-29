@@ -109,6 +109,19 @@ def _rename_no_replace(source: str, destination: str) -> None:
     except FileExistsError:
         raise
     except OSError as exc:
+        # FAT32/exFAT and similar filesystems do not support hard links either.
+        # Fall back to a lexists() collision check + atomic same-directory replace.
+        if exc.errno in (
+            errno.EPERM,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        ):
+            if os.path.lexists(destination):
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), destination
+                ) from exc
+            os.replace(source, destination)
+            return
         raise OSError(
             exc.errno or errno.EXDEV,
             "Cannot atomically publish output on this filesystem: "

@@ -126,7 +126,7 @@ def test_resolution_is_downscaled_and_never_upscaled(tmp_path):
     assert int(small_video["width"]) <= 640 and int(small_video["height"]) <= 360
 
 
-def test_720p60_is_preserved_when_level_permits(tmp_path):
+def test_720p60_is_reduced_to_30fps_for_hisense_spec(tmp_path):
     source = make_media(tmp_path / "720p60.mp4", size="1280x720", rate=60,
                         duration=1, profile="high")
     engine = FFmpegEngine()
@@ -134,7 +134,8 @@ def test_720p60_is_preserved_when_level_permits(tmp_path):
     assert engine.encode(source, str(destination), "Fast (Low CPU)"), engine.last_result.message
     video = video_stream(probe_media(engine.last_result.output_path))
     rate = float(frame_rate(video["avg_frame_rate"]))
-    assert abs(rate - 60.0) < 0.1, rate
+    assert abs(rate - 30.0) < 0.1, rate
+    assert validate_output(engine.last_result.output_path)[0]
 
 
 def test_rotated_phone_video_is_downscaled_upright(tmp_path):

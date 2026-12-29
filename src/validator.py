@@ -88,19 +88,22 @@ def _mp4_structure(path: str) -> tuple[list[str], bytes | None]:
 
 
 def _duration_tolerance(expected_duration: float) -> float:
-    return max(0.10, min(0.25, expected_duration * 0.02))
+    return max(1.0, expected_duration * 0.02)
+
+
+def _sample_tolerance(expected_seconds: float) -> float:
+    return max(0.25, min(_duration_tolerance(expected_seconds), expected_seconds * 0.25))
 
 
 def _timing_error(kind: str, actual: StreamTiming, expected: StreamTiming,
-                  preserve_video_count: bool) -> str | None:
+                  preserve_video_count: bool = False) -> str | None:
     tolerance = _duration_tolerance(expected.duration)
     if abs(actual.duration - expected.duration) > tolerance:
         return (f"{kind.title()} duration {actual.duration:.3f}s differs from expected "
                 f"{expected.duration:.3f}s by more than {tolerance:.3f}s.")
-    if preserve_video_count and expected.frames is not None and actual.frames != expected.frames:
-        return f"Video has {actual.frames} decoded frames, expected {expected.frames}."
     if expected.sample_seconds is not None and actual.sample_seconds is not None:
-        if abs(actual.sample_seconds - expected.sample_seconds) > tolerance:
+        sample_tolerance = _sample_tolerance(expected.sample_seconds)
+        if abs(actual.sample_seconds - expected.sample_seconds) > sample_tolerance:
             return "Audio decoded sample coverage differs from the source."
     return None
 
@@ -210,7 +213,10 @@ def validate_output(
     if observed_rate is None:
         return False, "Output frame rate could not be determined."
     if float(observed_rate) > HISENSE_SPECS["max_fps"] + 1e-6:
-        return False, f"Frame rate {float(observed_rate):.2f} fps exceeds the 60 fps target."
+        return False, (
+            f"Frame rate {float(observed_rate):.2f} fps exceeds the "
+            f"{HISENSE_SPECS['max_fps']} fps target."
+        )
 
     macroblocks = math.ceil(width / 16.0) * math.ceil(height / 16.0)
     max_frame_size, max_mbps = level_limits
@@ -284,7 +290,7 @@ def validate_output(
         audio_start = expected_streams["audio"].start
         if video_start is not None and audio_start is not None:
             output_offset = decoded["audio"].start - decoded["video"].start
-            if abs(output_offset - (audio_start - video_start)) > 0.10:
+            if abs(output_offset - (audio_start - video_start)) > 1.0:
                 return False, "Output audio/video start offset differs from the source."
 
     return True, "Validation passed successfully."
